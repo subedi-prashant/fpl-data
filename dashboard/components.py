@@ -106,8 +106,72 @@ def average_difficulty(fixtures: pd.DataFrame) -> float:
     return float(fixtures["difficulty"].mean()) if not fixtures.empty else 3.0
 
 
-def move_reasons(outgoing: pd.DataFrame, incoming: pd.DataFrame, team_fixtures: pd.DataFrame, horizon: int) -> list[str]:
+def price_move_text(direction: int, updates: int) -> str:
+    """FPL's predictor wording: past ±100% a change is expected at that update, but not guaranteed."""
+    change = "rise" if direction > 0 else "fall"
+    when = "at the next price update" if updates == 0 else f"within {updates + 1} price updates"
+    return f"FPL's predictor expects a price {change} {when}"
+
+
+def ban_text(ban: int) -> str:
+    return f"one booking from a {ban}-match ban"
+
+
+def squad_alerts(squad: pd.DataFrame, price_moves: Mapping[int, tuple[int, int]] | None = None, rotation_minutes: float = 60.0) -> list[str]:
+    """Markdown lines for squad players a pundit would warn about: flags, bans, price falls, rotation."""
+    price_moves = price_moves or {}
+    lines = []
+    for player in squad.sort_values("squad_pos").to_dict("records") if "squad_pos" in squad else squad.to_dict("records"):
+        name = f"**{player['web_name']}** ({player['team_short']})"
+        status = str(player.get("status") or "a")
+        if status != "a":
+            note = player.get("availability_note") or player.get("status_label") or "Flagged by FPL"
+            lines.append(f"{status_badge(player)} {name} · {_markdown_safe(note)}")
+        elif float(player.get("xmins_next", 90) or 0) < rotation_minutes and int(player.get("squad_pos", 1) or 1) <= 11:
+            lines.append(f":gray-badge[:material/schedule: Rotation risk] {name} · about {float(player['xmins_next']):.0f} expected minutes next gameweek")
+        ban = int(player.get("ban_risk", 0) or 0)
+        if ban:
+            lines.append(f":orange-badge[:material/style: Ban risk] {name} · {ban_text(ban).capitalize()}")
+        move = price_moves.get(int(player.get("id", -1)))
+        if move and move[0] < 0:
+            lines.append(f":orange-badge[:material/trending_down: Price fall] {name} · {price_move_text(*move)}")
+    return lines
+
+
+def captain_summary(options: pd.DataFrame, pick: Mapping) -> str:
+    """One-paragraph captaincy verdict in a pundit's terms: pick, vice, and whether it's a close call."""
+    if options.empty or pick.get("captain") is None:
+        return "No captaincy options: none of your players has a fixture."
+    rows = options.set_index("player_id")
+    captain = rows.loc[pick["captain"]]
+    text = f"Captain **{captain['web_name']}**: {captain['xp']:.1f} xP, {captain['return_chance']:.0%} chance of a goal or assist ({_markdown_safe(captain['fixtures'])})."
+    if pick.get("vice") is not None:
+        vice = rows.loc[pick["vice"]]
+        text += f" Vice **{vice['web_name']}** ({vice['xp']:.1f} xP)."
+    if pick.get("close_call"):
+        safer = rows.loc[pick["safer"]]
+        other = rows.loc[pick["vice"] if pick["safer"] == pick["captain"] else pick["captain"]]
+        text += (
+            f" It's a close call ({pick['margin']:.1f} pts apart): **{safer['web_name']}** is the safer pick at {safer['selected_pct']:.0f}% owned, "
+            f"**{other['web_name']}** the differential at {other['selected_pct']:.0f}%."
+        )
+    return text
+
+
+def team_chip_text(row: Mapping, next_gameweek: int) -> str:
+    label, best, value = row["label"], int(row["best_gw"]), float(row["value"])
+    measure = "bench" if row["chip"] == "bboost" else "captain"
+    double = " (a double gameweek)" if row.get("double") else ""
+    if row["action"] == "play_now":
+        return f"**Play {label} this week.** GW{best} is its best week before it expires after GW{row['stop']}: your {measure} projects {value:.1f} pts{double}, against {row['average']:.1f} on average."
+    if row["action"] == "best_week":
+        return f"**Save {label} for GW{best}**{double}: your {measure} projects {value:.1f} pts, the most before it expires after GW{row['stop']}."
+    return f"**Save {label}.** Its window runs to GW{row['stop']}, so wait for a double gameweek. Best projected week so far is GW{best} ({value:.1f} pts)."
+
+
+def move_reasons(outgoing: pd.DataFrame, incoming: pd.DataFrame, team_fixtures: pd.DataFrame, horizon: int, price_moves: Mapping[int, tuple[int, int]] | None = None) -> list[str]:
     """Plain-language reasons behind a recommended move, derived from the model inputs."""
+    price_moves = price_moves or {}
     reasons = []
     out_names = " and ".join(f"**{name}**" for name in outgoing["web_name"])
     in_names = " and ".join(f"**{name}**" for name in incoming["web_name"])
@@ -121,9 +185,17 @@ def move_reasons(outgoing: pd.DataFrame, incoming: pd.DataFrame, team_fixtures: 
             reasons.append(f"**{player['web_name']}** is flagged: {_markdown_safe(note)}.")
         elif player.get("xmins_next", 90) < 55:
             reasons.append(f"**{player['web_name']}** is a rotation risk: about {player['xmins_next']:.0f} expected minutes next gameweek.")
+        if int(player.get("ban_risk", 0) or 0):
+            reasons.append(f"**{player['web_name']}** is {ban_text(int(player['ban_risk']))}.")
+        move = price_moves.get(int(player.get("id", -1)))
+        if move and move[0] < 0:
+            reasons.append(f"Selling **{player['web_name']}** now beats the drop: {price_move_text(*move)}.")
     for player in incoming.to_dict("records"):
         if player.get("xmins_next", 0) >= 75:
             reasons.append(f"**{player['web_name']}** is a nailed starter: about {player['xmins_next']:.0f} expected minutes next gameweek.")
+        move = price_moves.get(int(player.get("id", -1)))
+        if move and move[0] > 0:
+            reasons.append(f"Buying **{player['web_name']}** now beats the rise: {price_move_text(*move)}.")
     out_runs = team_fixtures[team_fixtures["team_id"].isin(outgoing["team_id"])]
     in_runs = team_fixtures[team_fixtures["team_id"].isin(incoming["team_id"])]
     out_difficulty, in_difficulty = average_difficulty(out_runs), average_difficulty(in_runs)

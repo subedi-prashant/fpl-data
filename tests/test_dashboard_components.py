@@ -3,13 +3,17 @@ from __future__ import annotations
 import pandas as pd
 
 from dashboard.components import (
+    captain_summary,
     fixture_badges,
     fixture_run_text,
     formation_label,
     heat_style,
     move_reasons,
+    price_move_text,
     render_pitch,
+    squad_alerts,
     status_badge,
+    team_chip_text,
 )
 
 
@@ -111,3 +115,52 @@ def test_move_reasons_explain_projection_injury_fixtures_and_form() -> None:
     assert "**Fit** is a nailed starter: about 85 expected minutes next gameweek." in reasons
     assert any(reason.startswith("Easier fixtures") for reason in reasons)
     assert any(reason.startswith("Stronger recent form") for reason in reasons)
+
+
+def test_move_reasons_mention_bans_and_price_changes() -> None:
+    outgoing = pd.DataFrame([{"id": 1, "web_name": "Booked", "team_id": 1, "position": "DEF", "xp_window": 4.0, "status": "a", "xmins_next": 88.0, "xgi90_recent": 0.1, "ban_risk": 1}])
+    incoming = pd.DataFrame([{"id": 2, "web_name": "Riser", "team_id": 1, "position": "DEF", "xp_window": 6.0, "status": "a", "xmins_next": 60.0, "xgi90_recent": 0.1, "ban_risk": 0}])
+
+    reasons = move_reasons(outgoing, incoming, make_fixtures(), horizon=1, price_moves={1: (-1, 0), 2: (1, 1)})
+
+    assert "**Booked** is one booking from a 1-match ban." in reasons
+    assert "Selling **Booked** now beats the drop: FPL's predictor expects a price fall at the next price update." in reasons
+    assert "Buying **Riser** now beats the rise: FPL's predictor expects a price rise within 2 price updates." in reasons
+
+
+def test_squad_alerts_list_flags_bans_rotation_and_price_falls() -> None:
+    squad = make_squad().assign(team_short="ARS", xmins_next=85.0, ban_risk=0, availability_note="")
+    squad.loc[squad["id"] == 2, ["status", "availability_note"]] = ["i", "Knee injury - Expected back 21 Nov"]
+    squad.loc[squad["id"] == 3, "ban_risk"] = 1
+    squad.loc[squad["id"] == 4, "xmins_next"] = 40.0
+    squad.loc[squad["id"] == 13, "xmins_next"] = 10.0
+
+    alerts = squad_alerts(squad, price_moves={5: (-1, 0), 6: (1, 0)})
+
+    assert alerts == [
+        ":red-badge[:material/personal_injury: Injured] **Player 2** (ARS) · Knee injury - Expected back 21 Nov",
+        ":orange-badge[:material/style: Ban risk] **Player 3** (ARS) · One booking from a 1-match ban",
+        ":gray-badge[:material/schedule: Rotation risk] **Player 4** (ARS) · about 40 expected minutes next gameweek",
+        f":orange-badge[:material/trending_down: Price fall] **Player 5** (ARS) · {price_move_text(-1, 0)}",
+    ]
+
+
+def test_captain_summary_explains_a_close_call() -> None:
+    options = pd.DataFrame([
+        {"player_id": 1, "web_name": "Diff", "xp": 6.1, "return_chance": 0.55, "fixtures": "LEE (H)", "selected_pct": 8.0},
+        {"player_id": 2, "web_name": "Template", "xp": 6.0, "return_chance": 0.5, "fixtures": "CRY (H)", "selected_pct": 70.0},
+    ])
+    pick = {"captain": 1, "vice": 2, "close_call": True, "safer": 2, "margin": 0.1}
+
+    text = captain_summary(options, pick)
+
+    assert text.startswith("Captain **Diff**: 6.1 xP, 55% chance of a goal or assist (LEE (H)). Vice **Template** (6.0 xP).")
+    assert "**Template** is the safer pick at 70% owned, **Diff** the differential at 8%." in text
+
+
+def test_team_chip_text_covers_play_wait_and_save() -> None:
+    row = {"chip": "bboost", "label": "Bench Boost", "stop": 19, "best_gw": 13, "value": 12.4, "average": 9.0, "double": False, "action": "play_now"}
+
+    assert team_chip_text(row, 13).startswith("**Play Bench Boost this week.** GW13 is its best week before it expires after GW19: your bench projects 12.4 pts")
+    assert team_chip_text({**row, "chip": "3xc", "label": "Triple Captain", "best_gw": 15, "action": "best_week"}, 13).startswith("**Save Triple Captain for GW15**: your captain projects 12.4 pts")
+    assert team_chip_text({**row, "stop": 38, "action": "save"}, 13).startswith("**Save Bench Boost.** Its window runs to GW38")

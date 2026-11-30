@@ -63,6 +63,10 @@ FALLBACK_RATES = {
 DIFFICULTY_LABELS = {1: "Very easy", 2: "Easy", 3: "Medium", 4: "Hard", 5: "Very hard"}
 _MONTHS = {name: index for index, name in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], start=1)}
 _RETURN_DATE = re.compile(r"(?:expected back|suspended until|back on|return(?:s|ing)? on)\s+(\d{1,2})\s+([A-Za-z]{3,9})", re.IGNORECASE)
+_BAN_LENGTH = re.compile(r"(\d+)-match suspension", re.IGNORECASE)
+# Premier League yellow-card bans by length, with the last gameweek a booking still counts:
+# 5 bookings by the 19th league match -> 1 match, 10 by the 32nd -> 2 matches, 15 at any point -> 3 matches.
+SUSPENSION_DEADLINES = {1: 19, 2: 32, 3: 38}
 
 
 @dataclass(frozen=True)
@@ -77,6 +81,22 @@ class ModelConfig:
     strength_prior_scale: float = 3.0
     overall_strength_prior_scale: float = 0.4
     doubtful_recovery: float = 0.5
+    # Negative binomial shape for per-match counts (None means Poisson). Defensive actions,
+    # saves and goals conceded vary more from match to match than a Poisson allows: in
+    # 2026/27 the variance of defensive contributions was about twice their mean.
+    goals_dispersion: float | None = 5.0
+    dc_dispersion: float | None = 6.0
+    saves_dispersion: float | None = 8.0
+    # FPL assists also credit rebounds, deflected shots and penalties won, so they outnumber
+    # Opta xA (2026/27 GW1-11: DEF 1.1x, MID 1.3x, FWD 3.0x). The ratio is measured per
+    # position from this season's data, shrunk toward this prior; None disables it.
+    assist_prior_ratio: float = 1.25
+    assist_prior_xa: float | None = 20.0
+    # Weeks of pseudo-data behind the price-based start probability prior.
+    start_prior_strength: float = 0.5
+    start_prior_cap: float = 0.75
+    mins_start_prior: float = 80.0
+    position_start_priors: bool = True
 
 
 @dataclass(frozen=True)
@@ -141,32 +161,44 @@ def _decay(age: pd.Series | np.ndarray, half_life: float) -> np.ndarray:
     return np.power(0.5, np.asarray(age, dtype=float) / max(half_life, 1e-6))
 
 
-def _poisson_pmf(lam: np.ndarray, max_k: int) -> np.ndarray:
-    lam = np.clip(np.asarray(lam, dtype=float), 0.0, None)[:, None]
-    k = np.arange(max_k + 1)[None, :]
-    log_pmf = k * np.log(np.where(lam > 0, lam, 1.0)) - lam - np.array([math.lgamma(value + 1) for value in range(max_k + 1)])[None, :]
-    pmf = np.exp(log_pmf)
-    pmf[:, 1:] = np.where(lam > 0, pmf[:, 1:], 0.0)
-    pmf[:, 0] = np.exp(-lam[:, 0])
-    return pmf
+def count_pmf(mean: np.ndarray, max_k: int, dispersion: float | None = None) -> np.ndarray:
+    """P(X = 0..max_k) per row: Poisson, or negative binomial with variance mean + mean²/dispersion."""
+    mean = np.clip(np.asarray(mean, dtype=float), 0.0, None)[:, None]
+    k = np.arange(max_k + 1)
+    log_factorial = np.array([math.lgamma(value + 1) for value in k])
+    positive = mean > 0
+    safe = np.where(positive, mean, 1.0)
+    if dispersion is None:
+        log_pmf = k[None, :] * np.log(safe) - safe - log_factorial[None, :]
+    else:
+        shape = float(dispersion)
+        log_coefficient = np.array([math.lgamma(value + shape) - math.lgamma(shape) for value in k]) - log_factorial
+        log_pmf = log_coefficient[None, :] + shape * np.log(shape / (shape + safe)) + k[None, :] * np.log(safe / (shape + safe))
+    return np.where(positive, np.exp(log_pmf), (k[None, :] == 0).astype(float))
 
 
-def poisson_at_least(lam: np.ndarray, threshold: np.ndarray) -> np.ndarray:
-    lam = np.asarray(lam, dtype=float)
+def zero_probability(mean: np.ndarray | float, dispersion: float | None = None) -> np.ndarray:
+    mean = np.clip(np.asarray(mean, dtype=float), 0.0, None)
+    return np.exp(-mean) if dispersion is None else np.power(1.0 + mean / float(dispersion), -float(dispersion))
+
+
+def count_at_least(mean: np.ndarray, threshold: np.ndarray, dispersion: float | None = None) -> np.ndarray:
+    mean = np.asarray(mean, dtype=float)
     threshold = np.asarray(threshold, dtype=int)
     max_k = int(threshold.max()) if threshold.size else 0
     if max_k <= 0:
-        return np.zeros_like(lam)
-    pmf = _poisson_pmf(lam, max_k)
+        return np.zeros_like(mean)
+    pmf = count_pmf(mean, max_k, dispersion)
     below = np.where(np.arange(max_k + 1)[None, :] < threshold[:, None], pmf, 0.0).sum(axis=1)
     return np.where(threshold > 0, np.clip(1.0 - below, 0.0, 1.0), 0.0)
 
 
-def expected_floor_division(lam: np.ndarray, divisor: int) -> np.ndarray:
-    lam = np.asarray(lam, dtype=float)
-    peak = float(lam.max()) if lam.size else 0.0
-    max_k = int(max(25, math.ceil(peak + 10 * math.sqrt(peak) + 10)))
-    pmf = _poisson_pmf(lam, max_k)
+def expected_floor_division(mean: np.ndarray, divisor: int, dispersion: float | None = None) -> np.ndarray:
+    mean = np.asarray(mean, dtype=float)
+    peak = float(mean.max()) if mean.size else 0.0
+    spread = math.sqrt(peak + (peak * peak / dispersion if dispersion else 0.0))
+    max_k = int(max(25, math.ceil(peak + 10 * spread + 10)))
+    pmf = count_pmf(mean, max_k, dispersion)
     return (pmf * (np.arange(max_k + 1) // divisor)[None, :]).sum(axis=1)
 
 
@@ -228,7 +260,44 @@ def fixture_availability(player: Mapping, fixtures: pd.DataFrame, config: ModelC
     ineligible = _loan_ineligible_gameweeks(player.get("scout_risks"))
     if ineligible and "gw" in fixtures:
         availability = np.where(fixtures["gw"].astype(int).isin(ineligible).to_numpy(), 0.0, availability)
-    return np.clip(availability, 0.0, 1.0)
+    availability = np.clip(availability, 0.0, 1.0)
+    ban = suspension_ban_length(player.get("scout_risks"))
+    if ban and "gw" in fixtures:
+        availability = availability * (1.0 - _ban_probability(player, fixtures["gw"].astype(int).to_numpy(), availability, ban))
+    return availability
+
+
+def suspension_ban_length(scout_risks: object) -> int:
+    """Matches banned for the next booking when FPL flags a player as one yellow from a ban."""
+    if not isinstance(scout_risks, list):
+        return 0
+    for risk in scout_risks:
+        if isinstance(risk, Mapping) and risk.get("property") == "suspension_risk":
+            match = _BAN_LENGTH.search(str(risk.get("notes") or ""))
+            return int(match.group(1)) if match else 1
+    return 0
+
+
+def _ban_probability(player: Mapping, gameweeks: np.ndarray, availability: np.ndarray, ban: int) -> np.ndarray:
+    """P(serving a ban) per fixture: the first booking triggers it for the following `ban` fixtures.
+
+    Bookings only count toward the ban until the cut-off of that Premier League threshold.
+    """
+    position = str(player.get("position") or "MID")
+    cards_per_90 = float(player.get("yc90", FALLBACK_RATES["yc90"].get(position, 0.15)) or 0.0)
+    minutes_if_fit = float(player.get("p_start", 0.9)) * float(player.get("mins_start", 85.0)) + float(player.get("p_sub", 0.05)) * float(player.get("mins_sub", 20.0))
+    booked = availability * (1.0 - math.exp(-cards_per_90 * minutes_if_fit / 90.0))
+    deadline = SUSPENSION_DEADLINES.get(ban, 38)
+    first_booking = np.zeros(len(gameweeks))
+    clean_so_far = 1.0
+    for index, gameweek in enumerate(gameweeks):
+        if gameweek <= deadline:
+            first_booking[index] = clean_so_far * booked[index]
+            clean_so_far *= 1.0 - booked[index]
+    banned = np.zeros(len(gameweeks))
+    for index, probability in enumerate(first_booking):
+        banned[index + 1:index + 1 + ban] += probability
+    return np.clip(banned, 0.0, 1.0)
 
 
 def availability_note(player: Mapping) -> str:
@@ -237,6 +306,36 @@ def availability_note(player: Mapping) -> str:
         return ""
     news = str(player.get("news") or "").strip()
     return news or {"d": "Doubtful", "i": "Injured", "s": "Suspended", "u": "Unavailable", "n": "Not eligible"}.get(status, status)
+
+
+def played_fixtures(fixtures: pd.DataFrame) -> pd.Series:
+    """Fixtures that have reached full time. FPL only sets `finished` once bonus is confirmed,
+    which can be a day after the last match, so `finished_provisional` counts too."""
+    played = fixtures["finished"] == True
+    if "finished_provisional" in fixtures:
+        played = played | (fixtures["finished_provisional"] == True)
+    return played
+
+
+def provisional_gameweeks(gameweeks: pd.DataFrame, fixtures: pd.DataFrame) -> list[int]:
+    """Gameweeks FPL hasn't marked finished that already have at least one match at full time."""
+    open_gameweeks = set(gameweeks.loc[gameweeks["finished"] != True, "id"].astype(int))
+    played = fixtures[played_fixtures(fixtures)].dropna(subset=["gw"])
+    return sorted(open_gameweeks & set(played["gw"].astype(int)))
+
+
+def completed_stats(gameweek_stats: pd.DataFrame, players: pd.DataFrame, fixtures: pd.DataFrame) -> pd.DataFrame:
+    """Drop stats for team-gameweeks with a match still in progress, so partial games don't count."""
+    if gameweek_stats.empty or "started" not in fixtures:
+        return gameweek_stats
+    in_play = fixtures[(fixtures["started"] == True) & ~played_fixtures(fixtures)].dropna(subset=["gw"])
+    if in_play.empty:
+        return gameweek_stats
+    gameweek = in_play["gw"].astype(int)
+    unfinished = set(zip(in_play["team_h_id"].astype(int), gameweek)) | set(zip(in_play["team_a_id"].astype(int), gameweek))
+    team = gameweek_stats["player_id"].map(players.set_index("id")["team_id"])
+    keep = [(int(team_id), int(gw)) not in unfinished if pd.notna(team_id) else True for team_id, gw in zip(team, gameweek_stats["gw"])]
+    return gameweek_stats[keep]
 
 
 def team_fixture_counts(fixtures: pd.DataFrame) -> pd.DataFrame:
@@ -254,9 +353,10 @@ def team_fixture_xg(gameweek_stats: pd.DataFrame, players: pd.DataFrame, fixture
     team_of = players.set_index("id")["team_id"]
     stats = gameweek_stats.assign(team_id=gameweek_stats["player_id"].map(team_of)).dropna(subset=["team_id"])
     team_xg = stats.groupby([stats["team_id"].astype(int), "gw"])["expected_goals"].sum()
-    counts = team_fixture_counts(fixtures).set_index(["team_id", "gw"])["n_fixtures"]
+    played = fixtures[played_fixtures(fixtures)].dropna(subset=["gw"])
+    counts = team_fixture_counts(played).set_index(["team_id", "gw"])["n_fixtures"]
     result = {}
-    for fixture in fixtures[fixtures["finished"] == True].dropna(subset=["gw"]).itertuples():
+    for fixture in played.itertuples():
         for team_id in (int(fixture.team_h_id), int(fixture.team_a_id)):
             key = (team_id, int(fixture.gw))
             if key in team_xg.index:
@@ -307,7 +407,7 @@ def fit_team_ratings(
         [attack_prior.get(team_id, 0.0) for team_id in team_ids],
         [defence_prior.get(team_id, 0.0) for team_id in team_ids],
     ])
-    finished = fixtures[(fixtures["finished"] == True) & fixtures["team_h_score"].notna() & fixtures["team_a_score"].notna()].dropna(subset=["gw"])
+    finished = fixtures[played_fixtures(fixtures) & fixtures["team_h_score"].notna() & fixtures["team_a_score"].notna()].dropna(subset=["gw"])
     fixture_xg = fixture_xg or {}
     rows, targets, weights = [], [], []
     latest = int(finished["gw"].max()) if not finished.empty else 0
@@ -363,7 +463,7 @@ def difficulty_rating(goal_difference: np.ndarray | float) -> np.ndarray:
     return 1 + (np.asarray(goal_difference, dtype=float)[..., None] < edges).sum(axis=-1)
 
 
-def build_team_fixtures(fixtures: pd.DataFrame, teams: pd.DataFrame, ratings: TeamRatings, gameweeks: list[int]) -> pd.DataFrame:
+def build_team_fixtures(fixtures: pd.DataFrame, teams: pd.DataFrame, ratings: TeamRatings, gameweeks: list[int], config: ModelConfig = ModelConfig()) -> pd.DataFrame:
     columns = ["team_id", "fixture_id", "gw", "kickoff_time", "opponent_id", "opponent_short", "is_home", "xg_for", "xg_against", "cs_prob", "difficulty", "label"]
     upcoming = fixtures[fixtures["gw"].isin(gameweeks)] if gameweeks else fixtures.iloc[0:0]
     if upcoming.empty:
@@ -388,7 +488,7 @@ def build_team_fixtures(fixtures: pd.DataFrame, teams: pd.DataFrame, ratings: Te
                 "is_home": is_home,
                 "xg_for": goals_for,
                 "xg_against": goals_against,
-                "cs_prob": math.exp(-goals_against),
+                "cs_prob": float(zero_probability(goals_against, config.goals_dispersion)),
                 "label": f"{opponent_short} ({'H' if is_home else 'A'})",
             })
     team_fixtures = pd.DataFrame(rows)
@@ -435,20 +535,44 @@ def _player_rates(players: pd.DataFrame, gameweek_stats: pd.DataFrame, config: M
         rates[rate_name] = (weighted[stat].to_numpy() + prior * pseudo) / (weighted["minutes"].to_numpy() / 90.0 + pseudo)
     rates["weighted_minutes"] = weighted["minutes"].to_numpy()
     rates["position"] = indexed["position"]
+    multipliers = assist_multipliers(players, gameweek_stats, config)
+    rates["xa90"] = rates["xa90"] * rates["position"].map(multipliers).fillna(1.0)
     return rates
+
+
+def assist_multipliers(players: pd.DataFrame, gameweek_stats: pd.DataFrame, config: ModelConfig = ModelConfig()) -> dict[str, float]:
+    """FPL assists per Opta xA by position this season, shrunk toward `assist_prior_ratio`.
+
+    FPL also credits rebounds, deflected shots, penalties won and fouls won for direct
+    free-kick goals, so forwards in particular earn far more assists than their xA.
+    """
+    prior_ratio = config.assist_prior_ratio
+    if config.assist_prior_xa is None:
+        return {position: 1.0 for position in POSITIONS}
+    if gameweek_stats.empty or "assists" not in gameweek_stats:
+        return {position: prior_ratio for position in POSITIONS}
+    position = gameweek_stats["player_id"].map(players.set_index("id")["position"])
+    totals = gameweek_stats.groupby(position)[["assists", "expected_assists"]].sum()
+    return {
+        position: float(
+            (totals["assists"].get(position, 0.0) + prior_ratio * config.assist_prior_xa)
+            / (totals["expected_assists"].get(position, 0.0) + config.assist_prior_xa)
+        )
+        for position in POSITIONS
+    }
 
 
 def _minutes_model(players: pd.DataFrame, gameweek_stats: pd.DataFrame, fixtures: pd.DataFrame, config: ModelConfig) -> pd.DataFrame:
     model = pd.DataFrame(index=players["id"])
-    start_prior = _start_share_prior(players, fixtures)
+    start_prior = _start_share_prior(players, fixtures, config.start_prior_cap)
     if gameweek_stats.empty:
         model["p_start"] = start_prior.to_numpy()
         model["p_sub"] = 0.1
-        model["mins_start"] = 80.0
+        model["mins_start"] = config.mins_start_prior
         model["mins_sub"] = 20.0
         model["p60_start"] = 0.85
         return model
-    counts = team_fixture_counts(fixtures)
+    counts = team_fixture_counts(fixtures[played_fixtures(fixtures)])
     team_of = players.set_index("id")["team_id"]
     stats = gameweek_stats.assign(team_id=gameweek_stats["player_id"].map(team_of)).dropna(subset=["team_id"])
     stats["team_id"] = stats["team_id"].astype(int)
@@ -468,18 +592,35 @@ def _minutes_model(players: pd.DataFrame, gameweek_stats: pd.DataFrame, fixtures
         w_start_sixty=stats["w"] * stats["start_share"] * stats["sixty"],
     ).groupby("player_id")[["w", "w_start", "w_sub", "w_start_minutes", "w_sub_minutes", "w_start_sixty"]].sum()
     grouped = grouped.reindex(players["id"], fill_value=0.0)
-    prior_strength = 1.0
+    mins_prior, sixty_prior = _minutes_when_starting_prior(players, stats, config)
+    prior_strength = config.start_prior_strength
     model["p_start"] = (grouped["w_start"] + prior_strength * start_prior.to_numpy()) / (grouped["w"] + prior_strength)
     model["p_sub"] = (grouped["w_sub"] + prior_strength * 0.1) / (grouped["w"] + prior_strength)
     model["p_sub"] = np.minimum(model["p_sub"], 1.0 - model["p_start"])
-    model["mins_start"] = (grouped["w_start_minutes"] + 80.0) / (grouped["w_start"] + 1.0)
+    model["mins_start"] = (grouped["w_start_minutes"] + mins_prior) / (grouped["w_start"] + 1.0)
     model["mins_sub"] = (grouped["w_sub_minutes"] + 20.0) / (grouped["w_sub"] + 1.0)
-    model["p60_start"] = (grouped["w_start_sixty"] + 0.85) / (grouped["w_start"] + 1.0)
+    model["p60_start"] = (grouped["w_start_sixty"] + sixty_prior) / (grouped["w_start"] + 1.0)
     return model
 
 
-def _start_share_prior(players: pd.DataFrame, fixtures: pd.DataFrame) -> pd.Series:
-    played = fixtures[fixtures["finished"] == True]
+def _minutes_when_starting_prior(players: pd.DataFrame, stats: pd.DataFrame, config: ModelConfig) -> tuple[np.ndarray, np.ndarray]:
+    """League-wide minutes per start and 60-minute rate by position: keepers almost never come off."""
+    position = players.set_index("id")["position"].reindex(players["id"])
+    default_minutes = np.full(len(players), config.mins_start_prior)
+    default_sixty = np.full(len(players), 0.85)
+    if not config.position_start_priors:
+        return default_minutes, default_sixty
+    starts = stats[(stats["n_fixtures"] == 1) & (stats["starts"] >= 1)]
+    if starts.empty:
+        return default_minutes, default_sixty
+    by_position = starts.groupby(starts["player_id"].map(position))[["per_fixture_minutes", "sixty"]].mean()
+    minutes = position.map(by_position["per_fixture_minutes"]).fillna(config.mins_start_prior).to_numpy()
+    sixty = position.map(by_position["sixty"]).fillna(0.85).to_numpy()
+    return minutes, sixty
+
+
+def _start_share_prior(players: pd.DataFrame, fixtures: pd.DataFrame, cap: float = 0.75) -> pd.Series:
+    played = fixtures[played_fixtures(fixtures)]
     team_games = pd.concat([played["team_h_id"], played["team_a_id"]]).value_counts() if not played.empty else pd.Series(dtype=float)
     games = players["team_id"].map(team_games).fillna(0).astype(float)
     share = (players["starts"] / games.where(games > 0)).clip(0, 1)
@@ -488,7 +629,7 @@ def _start_share_prior(players: pd.DataFrame, fixtures: pd.DataFrame) -> pd.Seri
         mask = (players["position"] == position) & share.notna() & (games > 0)
         if mask.sum() >= 8 and players.loc[mask, "now_cost"].nunique() > 1:
             slope, intercept = np.polyfit(players.loc[mask, "now_cost"].astype(float), share[mask], 1)
-            prior[players["position"] == position] = (intercept + slope * players.loc[players["position"] == position, "now_cost"]).clip(0.05, 0.75)
+            prior[players["position"] == position] = (intercept + slope * players.loc[players["position"] == position, "now_cost"]).clip(0.05, cap)
     return prior
 
 
@@ -521,8 +662,9 @@ def project_players(
     config: ModelConfig = ModelConfig(),
 ) -> Projections:
     scoring = scoring or DEFAULT_SCORING
+    gameweek_stats = completed_stats(gameweek_stats, players, fixtures)
     ratings = fit_team_ratings(fixtures, teams, team_fixture_xg(gameweek_stats, players, fixtures), config)
-    team_fixtures = build_team_fixtures(fixtures, teams, ratings, gameweeks)
+    team_fixtures = build_team_fixtures(fixtures, teams, ratings, gameweeks, config)
     rates = _player_rates(players, gameweek_stats, config)
     minutes = _minutes_model(players, gameweek_stats, fixtures, config)
     model = players.set_index("id").join(rates.drop(columns=["position"])).join(minutes)
@@ -554,7 +696,7 @@ def project_players(
     bonus_multiplier = np.where(
         position.isin(["MID", "FWD"]),
         np.sqrt(attack_multiplier),
-        np.sqrt(np.exp(-rows["xg_against"]) / np.exp(-rows["base_against"])),
+        np.sqrt(zero_probability(rows["xg_against"], config.goals_dispersion) / zero_probability(rows["base_against"], config.goals_dispersion)),
     )
 
     rows["xmins"] = xmins
@@ -562,14 +704,15 @@ def project_players(
     rows["pts_appearance"] = scoring["long_play"] * p60 + scoring["short_play"] * (p_play - p60)
     rows["pts_goals"] = rows["xg90"] * xmins / 90.0 * attack_multiplier * goal_points
     rows["pts_assists"] = rows["xa90"] * xmins / 90.0 * attack_multiplier * scoring["assists"]
-    rows["pts_clean_sheet"] = p60 * np.exp(-rows["xg_against"] * start_share_of_match) * clean_sheet_points
-    rows["pts_conceded"] = p_start * expected_floor_division((rows["xg_against"] * start_share_of_match).to_numpy(), GOALS_CONCEDED_PER_POINT) * conceded_points
+    conceded_on_pitch = (rows["xg_against"] * start_share_of_match).to_numpy()
+    rows["pts_clean_sheet"] = p60 * zero_probability(conceded_on_pitch, config.goals_dispersion) * clean_sheet_points
+    rows["pts_conceded"] = p_start * expected_floor_division(conceded_on_pitch, GOALS_CONCEDED_PER_POINT, config.goals_dispersion) * conceded_points
     rows["pts_saves"] = np.where(
         position == "GKP",
-        p_start * expected_floor_division((rows["saves90"] * start_share_of_match * defence_multiplier).to_numpy(), SAVES_PER_POINT) * scoring["saves"],
+        p_start * expected_floor_division((rows["saves90"] * start_share_of_match * defence_multiplier).to_numpy(), SAVES_PER_POINT, config.saves_dispersion) * scoring["saves"],
         0.0,
     )
-    rows["pts_defensive"] = p_start * poisson_at_least((rows["dc90"] * start_share_of_match).to_numpy(), thresholds) * dc_points
+    rows["pts_defensive"] = p_start * count_at_least((rows["dc90"] * start_share_of_match).to_numpy(), thresholds, config.dc_dispersion) * dc_points
     rows["pts_bonus"] = rows["bonus90"] * xmins / 90.0 * bonus_multiplier
     rows["pts_cards"] = (rows["yc90"] * scoring["yellow_cards"] + rows["rc90"] * scoring["red_cards"]) * xmins / 90.0
     component_columns = [column for column in rows.columns if column.startswith("pts_")]
@@ -596,6 +739,7 @@ def project_players(
     summary["xmins_next"] = summary["id"].map(next_rows["xmins"]).fillna(0.0) if gameweeks else 0.0
     summary["availability_next"] = summary["id"].map(next_rows["availability"]).fillna(0.0) if gameweeks else 0.0
     summary["availability_note"] = [availability_note(player) for player in summary.to_dict("records")]
+    summary["ban_risk"] = [suspension_ban_length(risks) for risks in summary["scout_risks"]] if "scout_risks" in summary else 0
     summary["return_date"] = [parse_return_date(str(player.get("news") or ""), player.get("news_added")) if player.get("status") != "a" else None for player in summary.to_dict("records")]
     summary = summary.join(rates[["xg90", "xa90"]].reset_index(drop=True))
     summary["xgi90_model"] = summary["xg90"] + summary["xa90"]

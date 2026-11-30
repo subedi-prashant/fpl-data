@@ -6,7 +6,8 @@ import pandas as pd
 import requests
 import streamlit as st
 
-from dashboard.data import Manager, load_manager
+from dashboard.data import League, Manager, load_manager
+from fpl_data.advice import price_outlook
 from fpl_data.projections import Projections
 
 MANAGER_KEY = "manager"
@@ -66,6 +67,21 @@ def with_window_xp(players: pd.DataFrame, gameweeks: list[int]) -> pd.DataFrame:
 
 def team_runs(projections: Projections, gameweeks: list[int]) -> pd.DataFrame:
     return projections.team_fixtures[projections.team_fixtures["gw"].isin(gameweeks)]
+
+
+def price_moves(players: pd.DataFrame) -> dict[int, tuple[int, int]]:
+    """Player id -> (direction, price updates away) for changes FPL's predictor expects."""
+    return {int(row.id): (int(row.direction), int(row.updates)) for row in price_outlook(players).itertuples()}
+
+
+def deadline_text(league: League) -> str:
+    deadline = league.next_deadline
+    if deadline is None or pd.isna(deadline):
+        return "—"
+    try:
+        return deadline.tz_convert(st.context.timezone or "UTC").strftime("%a %d %b, %H:%M")
+    except (TypeError, ValueError, KeyError):
+        return deadline.strftime("%a %d %b, %H:%M UTC")
 
 
 def money(tenths: float) -> str:

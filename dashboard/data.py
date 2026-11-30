@@ -10,17 +10,21 @@ import requests
 import streamlit as st
 
 from fpl_data import frames
+from fpl_data.advice import Draft, draft_squad
 from fpl_data.client import BASE_URL, build_session
-from fpl_data.projections import Projections, project_players, scoring_from_bootstrap, upcoming_gameweeks
-from fpl_data.recommendations import build_manager_squad, infer_free_transfers
+from fpl_data.projections import Projections, project_players, provisional_gameweeks, scoring_from_bootstrap, upcoming_gameweeks
+from fpl_data.recommendations import PlannerSettings, TransferPlan, build_manager_squad, infer_free_transfers, plan_transfers
 
 CACHE_TTL = 15 * 60
-MAX_HORIZON = 6
+# Long enough to see past GW19, when the first set of chips expires.
+MAX_HORIZON = 8
+PLANNER_COLUMNS = ["id", "web_name", "team_id", "team_short", "position", "now_cost", "status"]
 
 
 @dataclass
 class League:
     scoring: dict
+    chip_rules: list
     teams: pd.DataFrame
     players: pd.DataFrame
     gameweeks: pd.DataFrame
@@ -84,10 +88,20 @@ def _fetch_league_payloads() -> tuple[dict, list[dict]]:
     return bootstrap, raw_fixtures
 
 
+def _live_stats(gameweeks: tuple[int, ...]) -> pd.DataFrame:
+    payloads = _get_all([f"event/{gameweek}/live/" for gameweek in gameweeks])
+    return frames.build_gameweek_stats(dict(zip(gameweeks, payloads)))
+
+
 @st.cache_data(ttl=6 * 3600, max_entries=4, show_spinner="Loading gameweek stats…")
 def _fetch_gameweek_stats(finished_gameweeks: tuple[int, ...]) -> pd.DataFrame:
-    payloads = _get_all([f"event/{gameweek}/live/" for gameweek in finished_gameweeks])
-    return frames.build_gameweek_stats(dict(zip(finished_gameweeks, payloads)))
+    return _live_stats(finished_gameweeks)
+
+
+@st.cache_data(ttl=CACHE_TTL, max_entries=4, show_spinner="Loading this gameweek's results…")
+def _fetch_provisional_stats(gameweeks: tuple[int, ...]) -> pd.DataFrame:
+    """Gameweeks still being played or awaiting bonus change often, so they get the short cache."""
+    return _live_stats(gameweeks)
 
 
 @st.cache_resource(ttl=CACHE_TTL, show_spinner=False)
@@ -95,16 +109,22 @@ def load_league() -> League:
     bootstrap, raw_fixtures = _fetch_league_payloads()
     teams = frames.build_teams(bootstrap)
     gameweeks = frames.build_gameweeks(bootstrap)
+    fixtures = frames.build_fixtures(raw_fixtures, teams)
     finished = tuple(int(gameweek) for gameweek in gameweeks.loc[gameweeks["finished"], "id"])
+    provisional = tuple(provisional_gameweeks(gameweeks, fixtures))
+    stats = [_fetch_gameweek_stats(finished)] if finished else []
+    if provisional:
+        stats.append(_fetch_provisional_stats(provisional))
     current = gameweeks.loc[gameweeks["is_current"], "id"]
     upcoming = upcoming_gameweeks(gameweeks, 1)
     return League(
         scoring=scoring_from_bootstrap(bootstrap),
+        chip_rules=list(bootstrap.get("chips") or []),
         teams=teams,
         players=frames.build_players(bootstrap),
         gameweeks=gameweeks,
-        fixtures=frames.build_fixtures(raw_fixtures, teams),
-        stats=_fetch_gameweek_stats(finished) if finished else frames.build_gameweek_stats({}),
+        fixtures=fixtures,
+        stats=pd.concat(stats, ignore_index=True) if stats else frames.build_gameweek_stats({}),
         current_gw=int(current.iloc[0]) if not current.empty else 1,
         next_gw=upcoming[0] if upcoming else None,
         fetched_at=pd.Timestamp.now(tz="UTC"),
@@ -158,6 +178,16 @@ def load_manager(manager_id: int) -> Manager:
         history=history,
         transfers=transfers,
     )
+
+
+@st.cache_resource(ttl=CACHE_TTL, max_entries=64, show_spinner="Searching every legal transfer…")
+def run_planner(squad: pd.DataFrame, players: pd.DataFrame, xp: pd.DataFrame, bank: int, settings: PlannerSettings, position: str | None = None, required_out: int | None = None) -> TransferPlan:
+    return plan_transfers(squad, players, xp, bank, settings, position=position, required_out=required_out)
+
+
+@st.cache_resource(ttl=CACHE_TTL, max_entries=32, show_spinner="Building a draft squad with unlimited free transfers…")
+def run_draft(squad: pd.DataFrame, players: pd.DataFrame, xp: pd.DataFrame, bank: int) -> Draft:
+    return draft_squad(squad, players, xp, bank)
 
 
 def refresh() -> None:

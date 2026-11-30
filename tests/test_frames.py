@@ -11,6 +11,8 @@ def test_build_players_maps_positions_prices_and_flags() -> None:
         "chance_of_playing_next_round": 75,
         "news": "Knock - 75% chance of playing",
         "scout_risks": {"property": "suspension_risk", "gameweek": None},
+        "price_change_percent": "-71.0",
+        "price_change_projections": [{"offset": 0, "projected_percent": "-98.4", "likelihood": -4}],
     })
 
     players = frames.build_players(bootstrap).set_index("id")
@@ -22,6 +24,9 @@ def test_build_players_maps_positions_prices_and_flags() -> None:
     assert first["status_label"] == "Doubtful"
     assert first["chance_of_playing"] == 75
     assert first["scout_risks"] == [{"property": "suspension_risk", "gameweek": None}]
+    assert first["price_change_percent"] == -71.0
+    assert first["price_change_projections"] == [{"offset": 0, "projected_percent": -98.4}]
+    assert players.loc[12, "price_change_projections"] == []
     assert players.loc[16, "expected_goals"] == 0.9
 
 

@@ -9,15 +9,22 @@ import pytest
 from fpl_data import frames
 from fpl_data.projections import (
     DEFAULT_SCORING,
+    ModelConfig,
+    assist_multipliers,
+    completed_stats,
+    count_at_least,
+    count_pmf,
     difficulty_rating,
     expected_floor_division,
     fit_team_ratings,
     fixture_availability,
     parse_return_date,
-    poisson_at_least,
+    played_fixtures,
     project_players,
     scoring_from_bootstrap,
+    suspension_ban_length,
     upcoming_gameweeks,
+    zero_probability,
 )
 from tests.synthetic import make_season, player_id
 
@@ -76,9 +83,74 @@ def test_poisson_helpers_match_brute_force() -> None:
     lam = np.array([0.0, 1.3, 10.0])
     pmf = lambda value, k: math.exp(-value) * value**k / math.factorial(k)
 
-    assert poisson_at_least(lam, np.array([10, 10, 10])) == pytest.approx([0.0] + [1 - sum(pmf(value, k) for k in range(10)) for value in lam[1:]])
-    assert poisson_at_least(lam, np.array([0, 0, 0])).tolist() == [0.0, 0.0, 0.0]
+    assert count_at_least(lam, np.array([10, 10, 10])) == pytest.approx([0.0] + [1 - sum(pmf(value, k) for k in range(10)) for value in lam[1:]])
+    assert count_at_least(lam, np.array([0, 0, 0])).tolist() == [0.0, 0.0, 0.0]
     assert expected_floor_division(lam, 2) == pytest.approx([sum((k // 2) * pmf(value, k) for k in range(60)) for value in lam], abs=1e-6)
+
+
+def test_negative_binomial_counts_match_brute_force_and_widen_the_tails() -> None:
+    mean, shape = np.array([0.0, 1.3, 8.0]), 6.0
+
+    def nb(value: float, k: int) -> float:
+        return math.exp(math.lgamma(k + shape) - math.lgamma(shape) - math.lgamma(k + 1)) * (shape / (shape + value)) ** shape * (value / (shape + value)) ** k
+
+    pmf = count_pmf(mean, 80, shape)
+    assert pmf[0].tolist() == [1.0] + [0.0] * 80
+    assert pmf[1:, :12] == pytest.approx(np.array([[nb(value, k) for k in range(12)] for value in mean[1:]]))
+    assert pmf.sum(axis=1) == pytest.approx([1.0, 1.0, 1.0], abs=1e-6)
+    assert zero_probability(mean, shape) == pytest.approx(pmf[:, 0])
+    assert zero_probability(mean) == pytest.approx(np.exp(-mean))
+    low, high = np.array([5.0]), np.array([14.0])
+    assert count_at_least(low, np.array([10]), shape)[0] > count_at_least(low, np.array([10]))[0]
+    assert count_at_least(high, np.array([10]), shape)[0] < count_at_least(high, np.array([10]))[0]
+    assert expected_floor_division(mean, 3, shape) == pytest.approx([sum((k // 3) * value for k, value in enumerate(row)) for row in count_pmf(mean, 200, shape)], abs=1e-6)
+
+
+def test_assist_multipliers_measure_fpl_assists_per_xa_and_shrink_small_samples() -> None:
+    players = pd.DataFrame({"id": [1, 2, 3], "position": ["MID", "FWD", "GKP"]})
+    stats = pd.DataFrame({"player_id": [1, 1, 2], "gw": [1, 2, 1], "assists": [10.0, 10.0, 6.0], "expected_assists": [8.0, 8.0, 2.0]})
+    config = ModelConfig(assist_prior_ratio=1.25, assist_prior_xa=20.0)
+
+    multipliers = assist_multipliers(players, stats, config)
+
+    assert multipliers["MID"] == pytest.approx((20 + 25) / (16 + 20))
+    assert multipliers["FWD"] == pytest.approx((6 + 25) / (2 + 20))
+    assert multipliers["GKP"] == pytest.approx(1.25)
+    assert assist_multipliers(players, stats, ModelConfig(assist_prior_xa=None)) == {"GKP": 1.0, "DEF": 1.0, "MID": 1.0, "FWD": 1.0}
+
+
+def test_one_yellow_from_a_ban_lowers_availability_after_the_next_match() -> None:
+    fixtures = fixtures_on(["2026-11-01", "2026-11-08", "2026-11-15", "2026-11-22"], [17, 18, 19, 20])
+    risk = [{"property": "suspension_risk", "notes": "This player currently has 4 Premier League yellow cards and will face a 1-match suspension on receiving their next."}]
+    player = {"status": "a", "position": "DEF", "yc90": 0.3, "p_start": 1.0, "mins_start": 90.0, "p_sub": 0.0, "mins_sub": 0.0, "scout_risks": risk}
+
+    availability = fixture_availability(player, fixtures)
+    booked = 1 - math.exp(-0.3)
+
+    assert suspension_ban_length(risk) == 1
+    assert suspension_ban_length([{"property": "suspension_risk", "notes": "... will face a 2-match suspension ..."}]) == 2
+    assert suspension_ban_length([{"property": "loan_ineligible", "gameweek": 3}]) == 0
+    assert availability[0] == 1.0
+    assert availability[1] == pytest.approx(1 - booked)
+    assert availability[2] == pytest.approx(1 - (1 - booked) * booked)
+    # A booking in GW20 no longer counts toward the five-yellow ban, which ends after the 19th match.
+    assert availability[3] == pytest.approx(1 - (1 - booked) ** 2 * booked)
+
+
+def test_provisionally_finished_matches_count_and_live_matches_are_ignored() -> None:
+    bootstrap, teams, players, fixtures, stats, _ = load()
+    fixtures.loc[fixtures["gw"] == 3, "finished"] = False
+    fixtures.loc[(fixtures["gw"] == 3) & (fixtures["team_h_id"] == 1), "finished_provisional"] = True
+    fixtures.loc[(fixtures["gw"] == 3) & (fixtures["team_h_id"] == 2), ["started", "finished_provisional"]] = [True, False]
+
+    played = played_fixtures(fixtures)
+    kept = completed_stats(stats, players, fixtures)
+    team_of = players.set_index("id")["team_id"]
+    gameweek_three = kept[kept["gw"] == 3]["player_id"].map(team_of)
+
+    assert int(played[fixtures["gw"] == 3].sum()) == 1
+    assert set(gameweek_three) == {1, 4}
+    assert len(kept[kept["gw"] < 3]) == len(stats[stats["gw"] < 3])
 
 
 def test_difficulty_rating_maps_goal_difference_to_five_levels() -> None:

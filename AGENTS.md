@@ -9,7 +9,8 @@
 
 ## Layout
 
-- `fpl_data/projections.py`: expected-points model. `fpl_data/recommendations.py`: transfer planner and FPL rules. Both are pure pandas/numpy and fully unit tested.
+- `fpl_data/projections.py`: expected-points model. `fpl_data/recommendations.py`: transfer planner and FPL rules. `fpl_data/advice.py`: the Gameweek brief's captaincy, chip, draft, price and target logic. All pure pandas/numpy and fully unit tested.
+- Model calibration choices (`ModelConfig` defaults) were picked with a walk-forward backtest on the season's live data; re-check them with `fpl-data backtest` before changing them.
 - `dashboard/app.py` is the Streamlit entrypoint (`st.navigation`); pages live in `dashboard/app_pages/` and their file names are their URL paths.
 - `dashboard/components.py` holds pure HTML/markdown builders so they can be tested without Streamlit.
 - The dashboard only uses the live public FPL API (cached 15 minutes); it does not read `data/fpl.db`.

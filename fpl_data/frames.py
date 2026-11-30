@@ -50,6 +50,17 @@ def _scout_risks(value: object) -> list[dict]:
     return []
 
 
+def _price_projections(value: object) -> list[dict]:
+    """FPL's price change predictor: progress toward the threshold (±100%) after each upcoming update."""
+    if not isinstance(value, list):
+        return []
+    return [
+        {"offset": int(item.get("offset") or 0), "projected_percent": _float(item.get("projected_percent"))}
+        for item in value
+        if isinstance(item, Mapping)
+    ]
+
+
 def build_teams(bootstrap: Mapping) -> pd.DataFrame:
     rows = [
         {
@@ -109,6 +120,10 @@ def build_players(bootstrap: Mapping) -> pd.DataFrame:
             "news_added": element.get("news_added"),
             "penalties_order": element.get("penalties_order"),
             "scout_risks": _scout_risks(element.get("scout_risks")),
+            "price_change_percent": _float(element.get("price_change_percent")),
+            "price_change_projections": _price_projections(element.get("price_change_projections")),
+            "transfers_in_event": int(element.get("transfers_in_event") or 0),
+            "transfers_out_event": int(element.get("transfers_out_event") or 0),
         })
     players = pd.DataFrame(rows)
     if players.empty:
@@ -131,6 +146,7 @@ def build_gameweeks(bootstrap: Mapping) -> pd.DataFrame:
             "is_next": bool(event.get("is_next", False)),
             "average_entry_score": event.get("average_entry_score"),
             "highest_score": event.get("highest_score"),
+            "most_captained": event.get("most_captained"),
         }
         for event in bootstrap.get("events", [])
     ]
@@ -161,6 +177,7 @@ def build_fixtures(raw_fixtures: Iterable[Mapping], teams: pd.DataFrame) -> pd.D
             "team_h_score": fixture.get("team_h_score"),
             "team_a_score": fixture.get("team_a_score"),
             "finished": bool(fixture.get("finished", False)),
+            "finished_provisional": bool(fixture.get("finished_provisional", fixture.get("finished", False))),
             "started": bool(fixture.get("started", False)),
         })
     fixtures = pd.DataFrame(rows)

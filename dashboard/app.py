@@ -49,7 +49,8 @@ st.html("""
 
 pages = {
     "Your team": [
-        st.Page("app_pages/planner.py", title="Transfer planner", icon=":material/swap_horiz:", default=True),
+        st.Page("app_pages/brief.py", title="Gameweek brief", icon=":material/campaign:", default=True),
+        st.Page("app_pages/planner.py", title="Transfer planner", icon=":material/swap_horiz:"),
         st.Page("app_pages/team.py", title="My team", icon=":material/groups:"),
         st.Page("app_pages/review.py", title="Decision review", icon=":material/query_stats:"),
     ],

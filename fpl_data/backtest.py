@@ -51,7 +51,9 @@ def fixtures_as_of(fixtures: pd.DataFrame, gameweek: int) -> pd.DataFrame:
     snapshot = fixtures.copy()
     future = snapshot["gw"].isna() | (snapshot["gw"] >= gameweek)
     snapshot.loc[future, ["team_h_score", "team_a_score"]] = None
-    snapshot.loc[future, "finished"] = False
+    for column in ("finished", "finished_provisional", "started"):
+        if column in snapshot:
+            snapshot.loc[future, column] = False
     return snapshot
 
 

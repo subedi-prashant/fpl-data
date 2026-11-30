@@ -5,17 +5,11 @@ import pandas as pd
 import streamlit as st
 
 from dashboard import ui
-from dashboard.components import fixture_badges, fixture_run_text, heat_style, move_reasons, status_badge
-from dashboard.data import CACHE_TTL, load_league, load_projections
-from fpl_data.recommendations import FREE_TRANSFER_VALUE, PlannerSettings, plan_transfers, suggest_lineup, validate_squad
+from dashboard.components import fixture_badges, fixture_run_text, heat_style, move_reasons, squad_alerts, status_badge
+from dashboard.data import PLANNER_COLUMNS, load_league, load_projections, run_planner
+from fpl_data.recommendations import FREE_TRANSFER_VALUE, PlannerSettings, suggest_lineup, validate_squad
 
-PROJECTION_COLUMNS = ["xp_next", "xmins_next", "availability_next", "availability_note", "return_date", "recent_points", "xgi90_recent", "xp_window", "xp_window_list"]
-PLANNER_COLUMNS = ["id", "web_name", "team_id", "team_short", "position", "now_cost", "status"]
-
-
-@st.cache_resource(ttl=CACHE_TTL, max_entries=64, show_spinner="Searching every legal transfer…")
-def run_planner(squad: pd.DataFrame, players: pd.DataFrame, xp: pd.DataFrame, bank: int, settings: PlannerSettings, position: str | None, required_out: int | None):
-    return plan_transfers(squad, players, xp, bank, settings, position=position, required_out=required_out)
+PROJECTION_COLUMNS = ["xp_next", "xmins_next", "availability_next", "availability_note", "return_date", "recent_points", "xgi90_recent", "ban_risk", "xp_window", "xp_window_list"]
 
 
 def player_panel(player: pd.Series, gameweeks: list[int], team_fixtures: pd.DataFrame, price_label: str, price: int) -> None:
@@ -52,7 +46,7 @@ def comparison_chart(out_players: pd.DataFrame, in_players: pd.DataFrame, gamewe
     )
 
 
-def render_move(move: pd.Series, summary: pd.DataFrame, squad: pd.DataFrame, gameweeks: list[int], team_fixtures: pd.DataFrame, recommended: bool) -> None:
+def render_move(move: pd.Series, summary: pd.DataFrame, squad: pd.DataFrame, gameweeks: list[int], team_fixtures: pd.DataFrame, recommended: bool, price_moves: dict) -> None:
     out_players = summary.loc[list(move["out_ids"])]
     in_players = summary.loc[list(move["in_ids"])]
     selling = squad.set_index("id")["selling_price"]
@@ -90,7 +84,7 @@ def render_move(move: pd.Series, summary: pd.DataFrame, squad: pd.DataFrame, gam
         if len(gameweeks) > 1:
             st.altair_chart(comparison_chart(out_players, in_players, gameweeks))
         st.markdown("**Why this move**")
-        st.markdown("\n".join(f"- {reason}" for reason in move_reasons(out_players, in_players, team_fixtures, len(gameweeks))))
+        st.markdown("\n".join(f"- {reason}" for reason in move_reasons(out_players, in_players, team_fixtures, len(gameweeks), price_moves)))
         st.caption(
             f"Budget check: {ui.money(move['selling_price'])} sale value + {ui.money(move['available_budget'] - move['selling_price'])} bank "
             f"= {ui.money(move['available_budget'])} available, incoming cost {ui.money(move['incoming_cost'])}. "
@@ -117,16 +111,8 @@ next_gw = projections.gameweeks[0]
 squad = manager.squad.merge(ui.with_window_xp(summary, projections.gameweeks)[["id", *PROJECTION_COLUMNS[:-2]]], on="id", how="left")
 lineup = suggest_lineup(squad, squad.set_index("id")["xp_next"].to_dict())
 
-deadline = league.next_deadline
-deadline_text = "—"
-if deadline is not None and not pd.isna(deadline):
-    timezone = st.context.timezone or "UTC"
-    try:
-        deadline_text = deadline.tz_convert(timezone).strftime("%a %d %b, %H:%M")
-    except (TypeError, ValueError, KeyError):
-        deadline_text = deadline.strftime("%a %d %b, %H:%M UTC")
 with st.container(horizontal=True):
-    st.metric(f"GW{next_gw} deadline", deadline_text, help="Shown in your browser's time zone.", border=True)
+    st.metric(f"GW{next_gw} deadline", ui.deadline_text(league), help="Shown in your browser's time zone.", border=True)
     st.metric("In the bank", ui.money(manager.bank), border=True)
     st.metric(
         "Free transfers",
@@ -136,13 +122,12 @@ with st.container(horizontal=True):
     )
     st.metric(f"Projected GW{next_gw}", f"{lineup['xi_points']:.1f} pts", help="Your best starting XI for next gameweek, captain counted twice.", border=True)
 
-flagged = squad[squad["status"] != "a"].sort_values("squad_pos")
-if not flagged.empty:
+price_moves = ui.price_moves(summary)
+alerts = squad_alerts(squad, price_moves)
+if alerts:
     with st.container(border=True):
-        st.markdown(f"**:material/medical_services: {len(flagged)} flagged player{'s' if len(flagged) != 1 else ''} in your squad**")
-        for _, player in flagged.iterrows():
-            note = player.get("availability_note") or player.get("status_label")
-            st.markdown(f"{status_badge(player)} **{player['web_name']}** ({player['team_short']}) · {note}")
+        st.markdown(f"**:material/medical_services: {len(alerts)} squad alert{'s' if len(alerts) != 1 else ''}**")
+        st.markdown("\n\n".join(alerts))
 
 with st.container(border=True):
     st.markdown("**Plan settings**")
@@ -263,7 +248,7 @@ selected_rows = [row for row in selection.selection.rows if row < len(options)]
 selected = options.iloc[selected_rows[0]] if selected_rows else best
 if selected is not None:
     is_best = best is not None and selected["out_ids"] == best["out_ids"] and selected["in_ids"] == best["in_ids"]
-    render_move(selected, summary_window, manager.squad, gameweeks, team_fixtures, recommended=is_best)
+    render_move(selected, summary_window, manager.squad, gameweeks, team_fixtures, recommended=is_best, price_moves=price_moves)
 
 st.subheader(f"Your squad, {ui.gameweek_span(gameweeks)}")
 roles = {player_id: "Captain" if player_id == lineup["captain"] else "Starter" for player_id in lineup["starting"]}
@@ -307,9 +292,11 @@ with st.expander("How recommendations are made", icon=":material/calculate:"):
 **Projected points (xP)** are built per fixture, the way public FPL models such as AIrsenal and the open-source FPL solvers work:
 
 - **Fixtures**: a Poisson team model rates every club's attack and defence (with home advantage) from this season's expected goals and results. That gives expected goals for and against in each match, clean-sheet odds and the 1–5 difficulty shown on badges. Blank and double gameweeks are handled automatically.
-- **Form**: each player's expected goals, assists, saves, defensive actions and bonus per 90 minutes, weighted toward recent gameweeks and blended with a price-based prior so a few big games don't dominate.
+- **Form**: each player's expected goals, assists, saves, defensive actions and bonus per 90 minutes, weighted toward recent gameweeks and blended with a price-based prior so a few big games don't dominate. Expected assists are scaled up to FPL's more generous assist rule, measured from this season's data.
+- **Match-to-match spread**: defensive contributions, saves and goals conceded vary more than a simple model assumes, so the odds of reaching the defensive-contribution threshold or keeping a clean sheet match what has actually happened this season.
 - **Minutes**: start probability and minutes from recent appearances, so rotation risks score lower.
-- **Injuries**: FPL's status, chance of playing and the "Expected back" or "Suspended until" date in the news. Injured players score zero until their return, then ramp up.
+- **Injuries and bans**: FPL's status, chance of playing and the "Expected back" or "Suspended until" date in the news. Injured players score zero until their return, then ramp up. Players one booking from a ban are discounted for the chance of being suspended.
+- **Freshness**: results count as soon as matches finish, before FPL confirms bonus.
 - **Scoring**: current FPL rules, read live from the game (appearance, goals, assists, clean sheets, goals conceded, saves, defensive contributions, bonus, cards).
 
 **Transfers**: every legal one- or two-transfer move is scored on your best XI each gameweek, captain counted twice, plus a small bench weighting. Nearer gameweeks count more (×0.84 per week). Hits cost 4 points, and a move must beat the value of saving a free transfer to be recommended.

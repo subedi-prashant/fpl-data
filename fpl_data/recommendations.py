@@ -279,6 +279,27 @@ class _SquadEvaluator:
         return per_gameweek @ self.decay, per_gameweek.sum(axis=1)
 
 
+def evaluate_squad(
+    squad: pd.DataFrame,
+    xp: pd.DataFrame,
+    decay: float = DECAY_BASE,
+    bench_weights: tuple[float, float, float, float] = BENCH_WEIGHTS,
+) -> tuple[float, float]:
+    """(Decay-weighted, raw) projected points of a squad: best XI + captain + weighted bench per gameweek."""
+    gameweeks = list(xp.columns)
+    if not gameweeks:
+        return 0.0, 0.0
+    evaluator = _SquadEvaluator(np.power(decay, np.arange(len(gameweeks))), bench_weights)
+    matrix = xp.reindex(columns=gameweeks).fillna(0.0)
+    tops = {}
+    for position, quota in POSITION_QUOTAS.items():
+        ids = squad.loc[squad["position"] == position, "id"].astype(int)
+        values = matrix.reindex(ids).fillna(0.0).to_numpy(dtype=float).reshape(-1, len(gameweeks))
+        tops[position] = evaluator.top_sums(evaluator.prefix_sums(values), [], quota, 1)
+    value, points = evaluator.value(tops)
+    return float(value[0]), float(points[0])
+
+
 def suggest_lineup(squad: pd.DataFrame, xp: Mapping[int, float]) -> dict:
     """Best starting XI, captain and bench order for one gameweek of projections."""
     by_position = {
